@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, Suspense } from 'react';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import io, { Socket } from 'socket.io-client';
 import Header from '@/components/Header';
@@ -20,10 +20,11 @@ import {
   Video,
   Share2,
   Sparkles,
-  Info
+  Info,
+  AlertTriangle
 } from 'lucide-react';
 
-export default function RoomPage() {
+function RoomContent() {
   const params = useParams();
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -36,6 +37,8 @@ export default function RoomPage() {
   const [usersCount, setUsersCount] = useState<number>(1);
   const [participants, setParticipants] = useState<RoomParticipant[]>([]);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [socketConnected, setSocketConnected] = useState(false);
+  const [connectionWarning, setConnectionWarning] = useState(false);
 
   // Video State
   const [videoState, setVideoState] = useState<VideoState>({
@@ -60,16 +63,26 @@ export default function RoomPage() {
     if (!roomId) return;
 
     const initialName = searchParams.get('name') || '';
-    const socketUrl = process.env.NEXT_PUBLIC_SOCKET_URL || window.location.origin;
+    const socketUrl = process.env.NEXT_PUBLIC_SOCKET_URL || (typeof window !== 'undefined' ? window.location.origin : '');
+
     const socketInstance: Socket = io(socketUrl, {
       transports: ['websocket', 'polling'],
+      reconnectionAttempts: 5,
+      timeout: 10000,
     });
 
     socketInstance.on('connect', () => {
+      setSocketConnected(true);
+      setConnectionWarning(false);
       socketInstance.emit('join-room', {
         roomId,
         userName: initialName || undefined,
       });
+    });
+
+    socketInstance.on('connect_error', () => {
+      setSocketConnected(false);
+      setConnectionWarning(true);
     });
 
     socketInstance.on('room-joined', (data) => {
@@ -161,6 +174,20 @@ export default function RoomPage() {
       />
 
       <main className="flex-1 max-w-7xl mx-auto w-full px-3 sm:px-6 py-4 flex flex-col gap-4">
+        {/* Socket Server Configuration Warning on Vercel */}
+        {connectionWarning && !socketConnected && (
+          <div className="w-full p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+              <span>
+                <strong>Connecting to real-time server...</strong> If deployed on Vercel, ensure your{' '}
+                <code className="px-1 py-0.5 rounded bg-black/40 text-amber-200">NEXT_PUBLIC_SOCKET_URL</code>{' '}
+                environment variable points to your free Socket server (e.g. Render / Railway).
+              </span>
+            </div>
+          </div>
+        )}
+
         {/* Waiting For Group Banner */}
         {usersCount < 2 && (
           <div className="w-full p-3.5 sm:p-4 rounded-2xl cinema-card border border-indigo-500/30 bg-indigo-950/20 flex flex-col sm:flex-row items-center justify-between gap-3 animate-in fade-in">
@@ -296,5 +323,23 @@ export default function RoomPage() {
         onSelectVideo={handleSelectVideo}
       />
     </div>
+  );
+}
+
+// Wrap in Suspense boundary for Next.js App Router & Vercel deployment
+export default function RoomPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-screen flex items-center justify-center bg-[#07090e] text-slate-300 text-sm">
+          <div className="flex items-center gap-3">
+            <span className="w-3 h-3 rounded-full bg-indigo-500 animate-ping" />
+            <span>Loading watch room...</span>
+          </div>
+        </div>
+      }
+    >
+      <RoomContent />
+    </Suspense>
   );
 }
