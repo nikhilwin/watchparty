@@ -1,10 +1,11 @@
 const { createServer } = require('http');
 const { parse } = require('url');
+const { createHmac } = require('crypto');
 const next = require('next');
 const { Server } = require('socket.io');
 
 const dev = process.env.NODE_ENV !== 'production';
-const hostname = 'localhost';
+const hostname = process.env.HOSTNAME || '0.0.0.0';
 const port = parseInt(process.env.PORT || '3000', 10);
 
 const app = next({ dev, hostname, port });
@@ -20,8 +21,50 @@ const DEFAULT_VIDEO = {
   timestamp: Date.now(),
 };
 
-// In-memory room state: roomId => { users: Set<socketId>, videoState: {...}, userProfiles: Map<socketId, { id, name, isHost }> }
+// In-memory room state: roomId => { users, callParticipants, videoState, userProfiles, hostId }
 const rooms = new Map();
+const STUN_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+];
+const configuredTurnUrls = (process.env.TURN_URLS || '')
+  .split(',')
+  .map((url) => url.trim())
+  .filter(Boolean);
+const turnUrls = configuredTurnUrls.filter((url) => /^turns?:/i.test(url));
+const turnSharedSecret = process.env.TURN_SHARED_SECRET;
+
+if (turnUrls.length !== configuredTurnUrls.length) {
+  console.warn('Ignoring TURN_URLS entries that do not use the turn: or turns: scheme.');
+}
+
+if (turnUrls.length && !turnSharedSecret) {
+  console.warn('TURN_URLS is set but TURN_SHARED_SECRET is missing; calls will use STUN only.');
+}
+
+const getIceServers = (socketId) => {
+  if (!turnUrls.length || !turnSharedSecret) {
+    return { iceServers: STUN_SERVERS, turnAvailable: false };
+  }
+
+  const username = `${Math.floor(Date.now() / 1000) + 3600}:${socketId}`;
+  const credential = createHmac('sha1', turnSharedSecret).update(username).digest('base64');
+
+  return {
+    iceServers: [
+      ...STUN_SERVERS,
+      { urls: turnUrls, username, credential },
+    ],
+    turnAvailable: true,
+  };
+};
+
+const normalizeRoomId = (roomId) => {
+  if (typeof roomId !== 'string') return null;
+  const normalized = roomId.trim().toLowerCase();
+  return /^[a-z0-9_-]{1,80}$/.test(normalized) ? normalized : null;
+};
 
 app.prepare().then(() => {
   const server = createServer(async (req, res) => {
@@ -54,7 +97,8 @@ app.prepare().then(() => {
         room = {
           users: new Set(),
           videoState: { ...DEFAULT_VIDEO },
-          userProfiles: new Map()
+          userProfiles: new Map(),
+          callParticipants: new Set()
         };
         rooms.set(roomId, room);
       }
@@ -201,56 +245,129 @@ app.prepare().then(() => {
       io.to(roomId).emit('chat-message', message);
     });
 
-    // Multi-Peer WebRTC Voice & Video Signaling (Mesh)
-    socket.on('call-join', ({ roomId }) => {
+    // Socket.IO carries signaling only; WebRTC sends encrypted media peer-to-peer or via TURN.
+    const getCurrentRoom = (requestedRoomId) => {
+      const roomId = normalizeRoomId(requestedRoomId);
+      if (!roomId || roomId !== currentRoomId) return null;
       const room = rooms.get(roomId);
-      const senderName = room?.userProfiles.get(socket.id)?.name || 'Viewer';
-      // Broadcast to all other room members that this user entered the voice/video call
-      socket.to(roomId).emit('peer-call-joined', {
-        peerId: socket.id,
-        peerName: senderName
-      });
-    });
+      return room?.users.has(socket.id) ? room : null;
+    };
 
-    socket.on('call-leave', ({ roomId }) => {
-      socket.to(roomId).emit('peer-call-left', {
-        peerId: socket.id
-      });
-    });
+    const notifyCallLeft = (room) => {
+      room.callParticipants.delete(socket.id);
+      for (const peerId of room.callParticipants) {
+        io.to(peerId).emit('peer-call-left', { peerId: socket.id });
+        io.to(peerId).emit('peer-call-state', {
+          peerId: socket.id,
+          inCall: false,
+          isAudioMuted: false,
+          isVideoOff: false,
+        });
+      }
+    };
 
-    socket.on('webrtc-offer', ({ roomId, targetId, sdp }) => {
-      const room = rooms.get(roomId);
-      const senderName = room?.userProfiles.get(socket.id)?.name || 'Viewer';
-      if (targetId) {
-        io.to(targetId).emit('webrtc-offer', { sdp, senderId: socket.id, senderName });
-      } else {
-        socket.to(roomId).emit('webrtc-offer', { sdp, senderId: socket.id, senderName });
+    socket.on('call-join', (payload = {}) => {
+      const { roomId } = payload || {};
+      const room = getCurrentRoom(roomId);
+      if (!room) return;
+
+      const alreadyInCall = room.callParticipants.has(socket.id);
+      const senderName = room.userProfiles.get(socket.id)?.name || 'Viewer';
+      socket.emit('call-ice-servers', getIceServers(socket.id));
+      room.callParticipants.add(socket.id);
+
+      if (!alreadyInCall) {
+        for (const peerId of room.callParticipants) {
+          if (peerId !== socket.id) {
+            io.to(peerId).emit('peer-call-joined', {
+              peerId: socket.id,
+              peerName: senderName,
+            });
+          }
+        }
       }
     });
 
-    socket.on('webrtc-answer', ({ roomId, targetId, sdp }) => {
-      if (targetId) {
-        io.to(targetId).emit('webrtc-answer', { sdp, senderId: socket.id });
-      } else {
-        socket.to(roomId).emit('webrtc-answer', { sdp, senderId: socket.id });
-      }
+    socket.on('call-leave', (payload = {}) => {
+      const { roomId } = payload || {};
+      const room = getCurrentRoom(roomId);
+      if (room?.callParticipants.has(socket.id)) notifyCallLeft(room);
     });
 
-    socket.on('webrtc-ice-candidate', ({ roomId, targetId, candidate }) => {
-      if (targetId) {
-        io.to(targetId).emit('webrtc-ice-candidate', { candidate, senderId: socket.id });
-      } else {
-        socket.to(roomId).emit('webrtc-ice-candidate', { candidate, senderId: socket.id });
-      }
-    });
+    socket.on('webrtc-offer', (payload = {}) => {
+      const { roomId, targetId, sdp } = payload || {};
+      const room = getCurrentRoom(roomId);
+      if (
+        !room?.callParticipants.has(socket.id) ||
+        typeof targetId !== 'string' ||
+        !room.callParticipants.has(targetId) ||
+        !sdp ||
+        sdp.type !== 'offer' ||
+        typeof sdp.sdp !== 'string' ||
+        sdp.sdp.length > 100_000
+      ) return;
 
-    socket.on('call-state', ({ roomId, inCall, isAudioMuted, isVideoOff }) => {
-      socket.to(roomId).emit('peer-call-state', {
-        peerId: socket.id,
-        inCall,
-        isAudioMuted,
-        isVideoOff
+      io.to(targetId).emit('webrtc-offer', {
+        sdp,
+        senderId: socket.id,
+        senderName: room.userProfiles.get(socket.id)?.name || 'Viewer',
       });
+    });
+
+    socket.on('webrtc-answer', (payload = {}) => {
+      const { roomId, targetId, sdp } = payload || {};
+      const room = getCurrentRoom(roomId);
+      if (
+        !room?.callParticipants.has(socket.id) ||
+        typeof targetId !== 'string' ||
+        !room.callParticipants.has(targetId) ||
+        !sdp ||
+        sdp.type !== 'answer' ||
+        typeof sdp.sdp !== 'string' ||
+        sdp.sdp.length > 100_000
+      ) return;
+
+      io.to(targetId).emit('webrtc-answer', { sdp, senderId: socket.id });
+    });
+
+    socket.on('webrtc-ice-candidate', (payload = {}) => {
+      const { roomId, targetId, candidate } = payload || {};
+      const room = getCurrentRoom(roomId);
+      if (
+        !room?.callParticipants.has(socket.id) ||
+        typeof targetId !== 'string' ||
+        !room.callParticipants.has(targetId) ||
+        !candidate ||
+        typeof candidate.candidate !== 'string' ||
+        candidate.candidate.length > 2048
+      ) return;
+
+      io.to(targetId).emit('webrtc-ice-candidate', {
+        candidate,
+        senderId: socket.id,
+      });
+    });
+
+    socket.on('call-state', (payload = {}) => {
+      const { roomId, inCall, isAudioMuted, isVideoOff } = payload || {};
+      const room = getCurrentRoom(roomId);
+      if (!room?.callParticipants.has(socket.id)) return;
+      if (
+        typeof inCall !== 'boolean' ||
+        typeof isAudioMuted !== 'boolean' ||
+        typeof isVideoOff !== 'boolean'
+      ) return;
+
+      for (const peerId of room.callParticipants) {
+        if (peerId !== socket.id) {
+          io.to(peerId).emit('peer-call-state', {
+            peerId: socket.id,
+            inCall,
+            isAudioMuted,
+            isVideoOff,
+          });
+        }
+      }
     });
 
     // Disconnect cleanup
@@ -260,6 +377,9 @@ app.prepare().then(() => {
       if (room) {
         const profile = room.userProfiles.get(socket.id);
         const leavingName = profile?.name || 'A participant';
+        const wasInCall = room.callParticipants.has(socket.id);
+
+        if (wasInCall) notifyCallLeft(room);
 
         room.users.delete(socket.id);
         room.userProfiles.delete(socket.id);
@@ -272,10 +392,6 @@ app.prepare().then(() => {
           participants: Array.from(room.userProfiles.values())
         });
 
-        socket.to(currentRoomId).emit('peer-call-left', {
-          peerId: socket.id
-        });
-
         io.to(currentRoomId).emit('chat-message', {
           id: 'sys-' + Date.now(),
           senderId: 'system',
@@ -285,6 +401,7 @@ app.prepare().then(() => {
           isSystem: true
         });
 
+        socket.leave(currentRoomId);
         if (room.users.size === 0) {
           rooms.delete(currentRoomId);
         }

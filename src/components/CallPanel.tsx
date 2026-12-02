@@ -57,6 +57,9 @@ export default function CallPanel({
 
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const iceServersRef = useRef<RTCIceServer[]>(RTC_CONFIG.iceServers || []);
+  const turnAvailableRef = useRef(false);
+  const callJoinedRef = useRef(false);
   // Store RTCPeerConnection per remote peer
   const peerConnections = useRef<Map<string, RTCPeerConnection>>(new Map());
   // Store ICE candidates queued before remote description
@@ -72,6 +75,7 @@ export default function CallPanel({
     peerConnections.current.forEach((pc) => pc.close());
     peerConnections.current.clear();
     iceCandidatesQueue.current.clear();
+    iceServersRef.current = RTC_CONFIG.iceServers || [];
 
     if (localVideoRef.current) {
       localVideoRef.current.srcObject = null;
@@ -79,17 +83,14 @@ export default function CallPanel({
 
     setRemotePeers(new Map());
     setInCall(false);
+    setIsAudioMuted(false);
+    setIsVideoOff(false);
     setCallStatus('Call ended');
 
-    if (socket) {
+    if (socket && callJoinedRef.current) {
       socket.emit('call-leave', { roomId });
-      socket.emit('call-state', {
-        roomId,
-        inCall: false,
-        isAudioMuted: false,
-        isVideoOff: false,
-      });
     }
+    callJoinedRef.current = false;
   }, [socket, roomId]);
 
   // Create an RTCPeerConnection for a specific remote peer
@@ -98,7 +99,7 @@ export default function CallPanel({
       let pc = peerConnections.current.get(peerId);
       if (pc && pc.signalingState !== 'closed') return pc;
 
-      pc = new RTCPeerConnection(RTC_CONFIG);
+      pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
       peerConnections.current.set(peerId, pc);
 
       // Add local stream tracks to this peer connection
@@ -137,7 +138,17 @@ export default function CallPanel({
       };
 
       pc.onconnectionstatechange = () => {
-        if (pc!.connectionState === 'disconnected' || pc!.connectionState === 'failed') {
+        if (pc!.connectionState === 'connected') {
+          setCallStatus('Secure media connected');
+        } else if (pc!.connectionState === 'disconnected') {
+          setCallStatus('Reconnecting to a participant...');
+        } else if (pc!.connectionState === 'failed') {
+          setCallStatus(
+            turnAvailableRef.current
+              ? 'Connection failed. Check the TURN server and network.'
+              : 'Connection failed. Configure TURN for restrictive networks.'
+          );
+          pc!.close();
           peerConnections.current.delete(peerId);
           setRemotePeers((prev) => {
             const next = new Map(prev);
@@ -156,9 +167,15 @@ export default function CallPanel({
   const startCall = async () => {
     setErrorMsg(null);
     setCallStatus('Starting camera & mic...');
+    if (!socket?.connected) {
+      setErrorMsg('The call server is not connected. Please try again in a moment.');
+      setCallStatus('Call server unavailable');
+      return;
+    }
 
     try {
       let stream: MediaStream;
+      let cameraOff = false;
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           video: true,
@@ -170,6 +187,7 @@ export default function CallPanel({
           video: false,
           audio: true,
         });
+        cameraOff = true;
         setIsVideoOff(true);
       }
 
@@ -181,37 +199,19 @@ export default function CallPanel({
       setInCall(true);
       setCallStatus('In call');
 
-      // Notify the room that we joined the call
-      socket?.emit('call-join', { roomId });
-      socket?.emit('call-state', {
+      socket.emit('call-join', { roomId });
+      callJoinedRef.current = true;
+      socket.emit('call-state', {
         roomId,
         inCall: true,
         isAudioMuted: false,
-        isVideoOff,
+        isVideoOff: cameraOff,
       });
-
-      // Initiate connection to all other existing participants in the room
-      for (const p of participants) {
-        if (p.id !== socket?.id) {
-          const pc = getOrCreatePeerConnection(p.id, p.name);
-          try {
-            const offer = await pc.createOffer();
-            await pc.setLocalDescription(offer);
-            socket?.emit('webrtc-offer', {
-              roomId,
-              targetId: p.id,
-              sdp: offer,
-            });
-          } catch (e) {
-            console.error('Error creating offer for peer:', p.id, e);
-          }
-        }
-      }
-    } catch (err: any) {
+    } catch (err) {
       console.error('Call failed:', err);
-      setErrorMsg('Microphone or Camera access was denied.');
-      setCallStatus('Permissions required');
       endCall();
+      setErrorMsg('Microphone or camera access failed. Check browser permissions and try again.');
+      setCallStatus('Permissions required');
     }
   };
 
@@ -253,6 +253,19 @@ export default function CallPanel({
   useEffect(() => {
     if (!socket) return;
 
+    const handleIceServers = ({
+      iceServers,
+      turnAvailable,
+    }: {
+      iceServers?: RTCIceServer[];
+      turnAvailable?: boolean;
+    }) => {
+      if (Array.isArray(iceServers) && iceServers.length > 0) {
+        iceServersRef.current = iceServers;
+      }
+      turnAvailableRef.current = turnAvailable === true;
+    };
+
     // A new peer joined the voice/video call -> send them an offer
     const handlePeerCallJoined = async ({ peerId, peerName }: { peerId: string; peerName: string }) => {
       if (!localStreamRef.current) return;
@@ -281,28 +294,7 @@ export default function CallPanel({
       senderName: string;
     }) => {
       try {
-        // If receiver is not yet in call, attempt to acquire local media automatically
-        if (!localStreamRef.current) {
-          try {
-            const stream = await navigator.mediaDevices.getUserMedia({
-              video: true,
-              audio: true,
-            });
-            localStreamRef.current = stream;
-            if (localVideoRef.current) {
-              localVideoRef.current.srcObject = stream;
-            }
-            setInCall(true);
-          } catch {
-            const stream = await navigator.mediaDevices.getUserMedia({
-              video: false,
-              audio: true,
-            });
-            localStreamRef.current = stream;
-            setIsVideoOff(true);
-            setInCall(true);
-          }
-        }
+        if (!localStreamRef.current || sdp.type !== 'offer') return;
 
         const pc = getOrCreatePeerConnection(senderId, senderName);
         await pc.setRemoteDescription(new RTCSessionDescription(sdp));
@@ -387,16 +379,16 @@ export default function CallPanel({
       setRemotePeers((prev) => {
         const next = new Map(prev);
         const existing = next.get(peerId);
-        if (existing) {
-          if (!peerActive) {
-            next.delete(peerId);
-          } else {
-            next.set(peerId, {
-              ...existing,
-              isAudioMuted: pMuted,
-              isVideoOff: pVOff,
-            });
-          }
+        if (!peerActive) {
+          next.delete(peerId);
+        } else {
+          next.set(peerId, {
+            peerId,
+            peerName: existing?.peerName || 'Viewer',
+            stream: existing?.stream || null,
+            isAudioMuted: pMuted,
+            isVideoOff: pVOff,
+          });
         }
         return next;
       });
@@ -418,6 +410,7 @@ export default function CallPanel({
     };
 
     socket.on('peer-call-joined', handlePeerCallJoined);
+    socket.on('call-ice-servers', handleIceServers);
     socket.on('webrtc-offer', handleOffer);
     socket.on('webrtc-answer', handleAnswer);
     socket.on('webrtc-ice-candidate', handleIceCandidate);
@@ -427,6 +420,7 @@ export default function CallPanel({
 
     return () => {
       socket.off('peer-call-joined', handlePeerCallJoined);
+      socket.off('call-ice-servers', handleIceServers);
       socket.off('webrtc-offer', handleOffer);
       socket.off('webrtc-answer', handleAnswer);
       socket.off('webrtc-ice-candidate', handleIceCandidate);
@@ -435,6 +429,13 @@ export default function CallPanel({
       socket.off('peer-left', handlePeerCallLeft);
     };
   }, [socket, roomId, getOrCreatePeerConnection]);
+
+  useEffect(() => {
+    return () => {
+      localStreamRef.current?.getTracks().forEach((track) => track.stop());
+      peerConnections.current.forEach((pc) => pc.close());
+    };
+  }, []);
 
   const remotePeerList = Array.from(remotePeers.values());
 
@@ -448,7 +449,9 @@ export default function CallPanel({
           </div>
           <div>
             <h3 className="text-xs font-semibold text-white">Group Voice & Video</h3>
-            <p className="text-[10px] text-slate-400">Multi-Peer Real-Time Mesh</p>
+            <p className="text-[10px] text-slate-400">
+              {inCall ? callStatus : 'Peer-to-peer · encrypted media'}
+            </p>
           </div>
         </div>
 

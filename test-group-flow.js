@@ -1,6 +1,7 @@
 const io = require('socket.io-client');
+const { createHmac } = require('crypto');
 
-const SERVER_URL = 'http://localhost:3000';
+const SERVER_URL = process.env.TEST_SERVER_URL || 'http://localhost:3000';
 const ROOM_ID = 'group-cinema-party-' + Date.now();
 
 console.log('🧪 Starting Watch Together Multi-Party & YouTube Integration Tests...\n');
@@ -122,21 +123,75 @@ async function runTests() {
     'David seeked YouTube stream to 130.5s, all 3 peers synchronized'
   );
 
-  // Test 8: Multi-Peer Group Call announcement
-  const receiveCallJoin = Promise.all([
-    new Promise((resolve) => client2.once('peer-call-joined', resolve)),
-    new Promise((resolve) => client3.once('peer-call-joined', resolve)),
-    new Promise((resolve) => client4.once('peer-call-joined', resolve))
-  ]);
-
+  // Test 8: Call credentials are issued only to room members
+  const aliceIceConfig = new Promise((resolve) => client1.once('call-ice-servers', resolve));
   client1.emit('call-join', { roomId: ROOM_ID });
-  const callJoinResults = await receiveCallJoin;
+  const iceConfig = await aliceIceConfig;
   assert(
-    callJoinResults.every((r) => r.peerName === 'Alice'),
-    'Alice started group call, Bob, Charlie, and David received peer-call-joined notification'
+    iceConfig.iceServers.some((server) => server.urls === 'stun:stun.l.google.com:19302'),
+    'Call join receives STUN configuration'
   );
+  if (process.env.TURN_SHARED_SECRET && process.env.TURN_URLS) {
+    const turnServer = iceConfig.iceServers.find((server) => Array.isArray(server.urls));
+    const expiresAt = Number(turnServer.username.split(':', 1)[0]);
+    const credentialLifetime = expiresAt - Math.floor(Date.now() / 1000);
+    const expectedCredential = createHmac('sha1', process.env.TURN_SHARED_SECRET)
+      .update(turnServer.username)
+      .digest('base64');
+    assert(
+      iceConfig.turnAvailable &&
+        credentialLifetime > 0 &&
+        credentialLifetime <= 3600 &&
+        turnServer.credential === expectedCredential,
+      'TURN credentials are short-lived and signed with the shared secret'
+    );
+  } else {
+    assert(iceConfig.turnAvailable === false, 'TURN is reported unavailable when not configured');
+  }
 
-  // Test 9: Member leaves room, count updates for remaining 3 members
+  // Test 9: Only existing call participants receive a new caller
+  const bobIceConfig = new Promise((resolve) => client2.once('call-ice-servers', resolve));
+  const bobJoinedCall = new Promise((resolve) => client1.once('peer-call-joined', resolve));
+  let roomOnlyPeerReceivedCall = false;
+  const recordRoomOnlyCall = () => {
+    roomOnlyPeerReceivedCall = true;
+  };
+  client3.once('peer-call-joined', recordRoomOnlyCall);
+  client4.once('peer-call-joined', recordRoomOnlyCall);
+  client2.emit('call-join', { roomId: ROOM_ID });
+  await Promise.all([bobIceConfig, bobJoinedCall]);
+  await sleep(100);
+  assert(!roomOnlyPeerReceivedCall, 'Room members outside the call receive no call signaling');
+
+  // Test 10: Signaling is routed only between active callers
+  const receiveOffer = new Promise((resolve) => client1.once('webrtc-offer', resolve));
+  client2.emit('webrtc-offer', {
+    roomId: ROOM_ID,
+    targetId: client1.id,
+    sdp: { type: 'offer', sdp: 'v=0\r\n' }
+  });
+  const offer = await receiveOffer;
+  assert(offer.senderId === client2.id && offer.sdp.type === 'offer', 'Valid offer reaches its intended caller');
+
+  let unauthorizedOfferReceived = false;
+  const recordUnauthorizedOffer = () => {
+    unauthorizedOfferReceived = true;
+  };
+  client1.once('webrtc-offer', recordUnauthorizedOffer);
+  client3.emit('call-join', null);
+  client3.emit('webrtc-offer', null);
+  client3.emit('webrtc-answer', null);
+  client3.emit('webrtc-ice-candidate', null);
+  client3.emit('call-state', null);
+  client3.emit('webrtc-offer', {
+    roomId: ROOM_ID,
+    targetId: client1.id,
+    sdp: { type: 'offer', sdp: 'v=0\r\n' }
+  });
+  await sleep(100);
+  assert(client3.connected && !unauthorizedOfferReceived, 'Invalid or unauthorized call signaling is ignored');
+
+  // Test 11: Member leaves room, count updates for remaining 3 members
   const receiveLeave = new Promise((resolve) => client1.once('peer-left', resolve));
   client4.disconnect();
   const leaveResult = await receiveLeave;

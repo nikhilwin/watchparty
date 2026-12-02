@@ -22,6 +22,8 @@
   - Quick-reaction emoji bar (🍿, 🎬, 🔥, 😂, ❤️, 😱, 👏).
 - **🎙️ Multi-Peer WebRTC Voice & Video**:
   - Mesh peer-to-peer audio and video directly in the browser for everyone in the call.
+  - STUN connectivity checks with optional TURN relay fallback for restrictive networks.
+  - WebRTC's DTLS-SRTP encrypts media in transit; Socket.IO carries call setup/signaling only.
   - Grid of video tiles showing each friend with name tag and mic mute indicator.
   - Individual Microphone mute/unmute and Camera on/off toggles.
   - Local Picture-in-Picture (PIP) preview.
@@ -36,7 +38,7 @@
 - **Styling**: [Tailwind CSS](https://tailwindcss.com/)
 - **Video Engine**: [ReactPlayer](https://github.com/cookpete/react-player) (YouTube, Vimeo, MP4, WebM, HLS)
 - **Real-Time Communication**: [Socket.IO](https://socket.io/) (unified server on port 3000)
-- **Peer-to-Peer Calling**: WebRTC Multi-Peer Mesh (`RTCPeerConnection` with STUN servers)
+- **Peer-to-Peer Calling**: WebRTC Multi-Peer Mesh with STUN and configurable TURN
 - **Icons**: [Lucide React](https://lucide.dev/)
 
 ---
@@ -97,6 +99,23 @@ Open your browser and navigate to:
 
 5. **Test Group Chat**:
    - Send chat messages and popcorn reactions 🍿 to test real-time group conversations.
+
+---
+
+## 📞 Call networking and deployment
+
+The app server handles room membership and WebRTC signaling (offers, answers, and ICE candidates). Audio/video travels directly between browsers whenever possible, so the app server does not process media frames. For networks where direct connectivity is blocked, configure a TURN service; TURN relays the already encrypted WebRTC packets and may incur bandwidth charges.
+
+Set these environment variables on the Node.js app server to enable TURN. Keep the shared secret server-side; the server issues each caller a signed credential that expires after one hour.
+
+```env
+TURN_URLS=turn:turn.example.com:3478?transport=udp,turns:turn.example.com:5349?transport=tcp
+TURN_SHARED_SECRET=<coturn-static-auth-secret>
+```
+
+Configure coturn (or a compatible TURN provider) to use the same static authentication secret with time-limited REST credentials. Expose the configured TURN listener ports and the provider's UDP relay port range to the internet. Use HTTPS for the web app and WSS for Socket.IO in production; camera and microphone access requires a secure browser context (HTTPS, or localhost in development).
+
+P2P mesh is a good fit for small calls (around 2–4 people). Each caller uploads media separately to every other caller, so bandwidth and device load increase as the group grows. For larger calls, use an SFU such as LiveKit rather than relying on mesh. If the app host cannot expose TURN-compatible UDP/TCP ports, deploy TURN separately or use a managed TURN provider and point `TURN_URLS` at it.
 
 ---
 
