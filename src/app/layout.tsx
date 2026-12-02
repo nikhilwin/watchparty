@@ -2,9 +2,9 @@ import type { Metadata } from 'next';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'Watch Together — 1-on-1 Synchronized Video & Voice Calling',
+  title: 'Watch Together — Group Video, Voice & Chat',
   description:
-    'A private cinema room for two people to watch authorized videos together in perfect sync with real-time video/voice calling and chat.',
+    'Create or join a private watch party to watch authorized videos together in sync with real-time voice, video, and chat.',
 };
 
 export default function RootLayout({

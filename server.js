@@ -66,6 +66,11 @@ const normalizeRoomId = (roomId) => {
   return /^[a-z0-9_-]{1,80}$/.test(normalized) ? normalized : null;
 };
 
+const normalizeName = (userName) => {
+  if (typeof userName !== 'string') return '';
+  return userName.trim().replace(/\s+/g, ' ').slice(0, 24);
+};
+
 app.prepare().then(() => {
   const server = createServer(async (req, res) => {
     try {
@@ -89,8 +94,11 @@ app.prepare().then(() => {
     let currentRoomId = null;
 
     socket.on('join-room', ({ roomId, userName }) => {
-      if (!roomId) return;
-      roomId = roomId.trim().toLowerCase();
+      roomId = normalizeRoomId(roomId);
+      if (!roomId) {
+        socket.emit('room-error', { message: 'Invalid room code.' });
+        return;
+      }
 
       let room = rooms.get(roomId);
       if (!room) {
@@ -98,7 +106,8 @@ app.prepare().then(() => {
           users: new Set(),
           videoState: { ...DEFAULT_VIDEO },
           userProfiles: new Map(),
-          callParticipants: new Set()
+          callParticipants: new Set(),
+          hostId: null
         };
         rooms.set(roomId, room);
       }
@@ -106,8 +115,9 @@ app.prepare().then(() => {
       currentRoomId = roomId;
       room.users.add(socket.id);
 
-      const isHost = room.users.size === 1;
-      const assignedName = userName?.trim() || `Viewer ${room.users.size}`;
+      if (!room.hostId) room.hostId = socket.id;
+      const isHost = room.hostId === socket.id;
+      const assignedName = normalizeName(userName) || `Viewer ${room.users.size}`;
       
       const userProfile = {
         id: socket.id,
@@ -192,26 +202,33 @@ app.prepare().then(() => {
     });
 
     socket.on('video-change', ({ roomId, video }) => {
+      roomId = normalizeRoomId(roomId);
+      if (!roomId) return;
       const room = rooms.get(roomId);
-      if (room && video) {
-        room.videoState = {
-          ...room.videoState,
-          url: video.url,
-          title: video.title || 'Online Video',
-          type: video.type || 'youtube',
-          currentTime: 0,
-          isPlaying: false,
-          timestamp: Date.now()
-        };
-      }
+      if (!room || !video || typeof video.url !== 'string') return;
+      const url = video.url.trim();
+      if (!/^https?:\/\//i.test(url) || url.length > 2048) return;
+      const cleanVideo = {
+        ...video,
+        url,
+        title: typeof video.title === 'string' ? video.title.trim().slice(0, 120) || 'Online Video' : 'Online Video',
+        type: video.type || 'youtube',
+      };
+      room.videoState = {
+        ...room.videoState,
+        ...cleanVideo,
+        currentTime: 0,
+        isPlaying: false,
+        timestamp: Date.now()
+      };
       const senderName = room?.userProfiles.get(socket.id)?.name || 'Someone';
-      socket.to(roomId).emit('peer-video-change', { video, senderId: socket.id, senderName });
+      socket.to(roomId).emit('peer-video-change', { video: cleanVideo, senderId: socket.id, senderName });
 
       io.to(roomId).emit('chat-message', {
         id: 'sys-' + Date.now(),
         senderId: 'system',
         senderName: 'System',
-        text: `${senderName} changed video to: "${video.title || 'new video'}"`,
+        text: `${senderName} changed video to: "${cleanVideo.title}"`,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         isSystem: true
       });
@@ -231,14 +248,16 @@ app.prepare().then(() => {
 
     // Chat messages
     socket.on('send-message', ({ roomId, text, senderName }) => {
-      if (!text || !text.trim()) return;
+      if (typeof text !== 'string') return;
+      const cleanText = text.trim().slice(0, 500);
+      if (!cleanText) return;
       const room = rooms.get(roomId);
-      const name = senderName || room?.userProfiles.get(socket.id)?.name || 'Viewer';
+      const name = normalizeName(senderName) || room?.userProfiles.get(socket.id)?.name || 'Viewer';
       const message = {
         id: 'msg-' + Date.now() + '-' + Math.random().toString(36).substring(2, 7),
         senderId: socket.id,
         senderName: name,
-        text: text.trim(),
+        text: cleanText,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         isSystem: false
       };
@@ -377,12 +396,25 @@ app.prepare().then(() => {
       if (room) {
         const profile = room.userProfiles.get(socket.id);
         const leavingName = profile?.name || 'A participant';
+        const wasHost = room.hostId === socket.id;
         const wasInCall = room.callParticipants.has(socket.id);
 
         if (wasInCall) notifyCallLeft(room);
-
         room.users.delete(socket.id);
         room.userProfiles.delete(socket.id);
+
+        if (wasHost) {
+          room.hostId = room.userProfiles.keys().next().value || null;
+          if (room.hostId) {
+            const nextHost = room.userProfiles.get(room.hostId);
+            if (nextHost) nextHost.isHost = true;
+            socket.to(currentRoomId).emit('host-changed', {
+              hostId: room.hostId,
+              hostName: nextHost?.name || 'Viewer',
+              participants: Array.from(room.userProfiles.values()),
+            });
+          }
+        }
 
         // Notify remaining participants
         socket.to(currentRoomId).emit('peer-left', {

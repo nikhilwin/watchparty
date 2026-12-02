@@ -25,7 +25,19 @@ export default function Header({
   const handleCopyLink = () => {
     if (typeof window === 'undefined') return;
     const url = window.location.href;
-    navigator.clipboard.writeText(url).then(() => {
+    const copyPromise = navigator.clipboard?.writeText
+      ? navigator.clipboard.writeText(url)
+      : Promise.reject(new Error('Clipboard API unavailable'));
+    copyPromise.catch(() => {
+      const textarea = document.createElement('textarea');
+      textarea.value = url;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+    }).finally(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 2500);
     });

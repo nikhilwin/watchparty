@@ -85,6 +85,11 @@ function RoomContent() {
       setConnectionWarning(true);
     });
 
+    socketInstance.on('room-error', (data: { message?: string }) => {
+      setConnectionWarning(true);
+      setSyncStatus(data.message || 'Unable to join this room');
+    });
+
     socketInstance.on('room-joined', (data) => {
       if (data.user?.name) setUserName(data.user.name);
       setUsersCount(data.usersCount);
@@ -106,6 +111,11 @@ function RoomContent() {
       setSyncStatus(`${data.peerName || 'Someone'} left`);
     });
 
+    socketInstance.on('host-changed', (data) => {
+      if (data.participants) setParticipants(data.participants);
+      setSyncStatus(`${data.hostName || 'A participant'} is now the host`);
+    });
+
     socketInstance.on('chat-message', (message: ChatMessage) => {
       setMessages((prev) => [...prev, message]);
     });
@@ -120,7 +130,19 @@ function RoomContent() {
   // Copy shareable link
   const handleCopyLink = () => {
     if (typeof window === 'undefined') return;
-    navigator.clipboard.writeText(window.location.href).then(() => {
+    const copyPromise = navigator.clipboard?.writeText
+      ? navigator.clipboard.writeText(window.location.href)
+      : Promise.reject(new Error('Clipboard API unavailable'));
+    copyPromise.catch(() => {
+      const textarea = document.createElement('textarea');
+      textarea.value = window.location.href;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+    }).finally(() => {
       setCopiedLink(true);
       setTimeout(() => setCopiedLink(false), 2500);
     });
