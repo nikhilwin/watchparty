@@ -169,36 +169,56 @@ app.prepare().then(() => {
     });
 
     // Video synchronization
-    socket.on('video-play', ({ roomId, currentTime }) => {
-      const room = rooms.get(roomId);
-      if (room) {
-        room.videoState.isPlaying = true;
-        room.videoState.currentTime = currentTime;
-        room.videoState.timestamp = Date.now();
-      }
-      const senderName = room?.userProfiles.get(socket.id)?.name || 'Someone';
-      socket.to(roomId).emit('peer-video-play', { currentTime, senderId: socket.id, senderName });
+    socket.on('video-play', (payload = {}) => {
+      const { roomId: requestedRoomId, currentTime } = payload || {};
+      const roomId = normalizeRoomId(requestedRoomId);
+      const room = roomId && roomId === currentRoomId ? rooms.get(roomId) : null;
+      if (!room?.users.has(socket.id) || !Number.isFinite(currentTime) || currentTime < 0) return;
+
+      const timestamp = Date.now();
+      room.videoState = { ...room.videoState, isPlaying: true, currentTime, timestamp };
+      const senderName = room.userProfiles.get(socket.id)?.name || 'Someone';
+      socket.to(roomId).emit('peer-video-play', {
+        currentTime,
+        timestamp,
+        senderId: socket.id,
+        senderName,
+      });
     });
 
-    socket.on('video-pause', ({ roomId, currentTime }) => {
-      const room = rooms.get(roomId);
-      if (room) {
-        room.videoState.isPlaying = false;
-        room.videoState.currentTime = currentTime;
-        room.videoState.timestamp = Date.now();
-      }
-      const senderName = room?.userProfiles.get(socket.id)?.name || 'Someone';
-      socket.to(roomId).emit('peer-video-pause', { currentTime, senderId: socket.id, senderName });
+    socket.on('video-pause', (payload = {}) => {
+      const { roomId: requestedRoomId, currentTime } = payload || {};
+      const roomId = normalizeRoomId(requestedRoomId);
+      const room = roomId && roomId === currentRoomId ? rooms.get(roomId) : null;
+      if (!room?.users.has(socket.id) || !Number.isFinite(currentTime) || currentTime < 0) return;
+
+      const timestamp = Date.now();
+      room.videoState = { ...room.videoState, isPlaying: false, currentTime, timestamp };
+      const senderName = room.userProfiles.get(socket.id)?.name || 'Someone';
+      socket.to(roomId).emit('peer-video-pause', {
+        currentTime,
+        timestamp,
+        senderId: socket.id,
+        senderName,
+      });
     });
 
-    socket.on('video-seek', ({ roomId, currentTime }) => {
-      const room = rooms.get(roomId);
-      if (room) {
-        room.videoState.currentTime = currentTime;
-        room.videoState.timestamp = Date.now();
-      }
-      const senderName = room?.userProfiles.get(socket.id)?.name || 'Someone';
-      socket.to(roomId).emit('peer-video-seek', { currentTime, senderId: socket.id, senderName });
+    socket.on('video-seek', (payload = {}) => {
+      const { roomId: requestedRoomId, currentTime } = payload || {};
+      const roomId = normalizeRoomId(requestedRoomId);
+      const room = roomId && roomId === currentRoomId ? rooms.get(roomId) : null;
+      if (!room?.users.has(socket.id) || !Number.isFinite(currentTime) || currentTime < 0) return;
+
+      const timestamp = Date.now();
+      room.videoState = { ...room.videoState, currentTime, timestamp };
+      const senderName = room.userProfiles.get(socket.id)?.name || 'Someone';
+      socket.to(roomId).emit('peer-video-seek', {
+        currentTime,
+        timestamp,
+        isPlaying: room.videoState.isPlaying,
+        senderId: socket.id,
+        senderName,
+      });
     });
 
     socket.on('video-change', ({ roomId, video }) => {
@@ -234,16 +254,23 @@ app.prepare().then(() => {
       });
     });
 
-    socket.on('sync-request', ({ roomId }) => {
-      socket.to(roomId).emit('peer-sync-request', { requesterId: socket.id });
-    });
+    socket.on('sync-request', (payload = {}) => {
+      const { roomId: requestedRoomId } = payload || {};
+      const roomId = normalizeRoomId(requestedRoomId);
+      const room = roomId && roomId === currentRoomId ? rooms.get(roomId) : null;
+      if (!room?.users.has(socket.id)) return;
 
-    socket.on('sync-response', ({ roomId, videoState, targetId }) => {
-      if (targetId) {
-        io.to(targetId).emit('peer-sync-response', { videoState });
-      } else {
-        socket.to(roomId).emit('peer-sync-response', { videoState });
-      }
+      const timestamp = Date.now();
+      const elapsed = room.videoState.isPlaying
+        ? Math.max(0, timestamp - room.videoState.timestamp) / 1000
+        : 0;
+      socket.emit('peer-sync-response', {
+        videoState: {
+          ...room.videoState,
+          currentTime: room.videoState.currentTime + elapsed,
+          timestamp,
+        },
+      });
     });
 
     // Chat messages

@@ -11,7 +11,8 @@ import {
   PhoneOff,
   User,
   Users,
-  AlertCircle
+  AlertCircle,
+  Volume2
 } from 'lucide-react';
 import { RoomParticipant } from '@/types';
 
@@ -29,6 +30,47 @@ interface RemotePeer {
   stream: MediaStream | null;
   isAudioMuted: boolean;
   isVideoOff: boolean;
+}
+
+interface RemoteAudioPlayerProps {
+  peerId: string;
+  stream: MediaStream;
+  audioElementsRef: React.MutableRefObject<Map<string, HTMLAudioElement>>;
+  onPlaybackBlocked: (peerId: string, blocked: boolean) => void;
+}
+
+function RemoteAudioPlayer({
+  peerId,
+  stream,
+  audioElementsRef,
+  onPlaybackBlocked,
+}: RemoteAudioPlayerProps) {
+  const audioRef = useRef<HTMLAudioElement>(null);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    audioElementsRef.current.set(peerId, audio);
+    audio.srcObject = stream;
+    let active = true;
+    audio.play()
+      .then(() => {
+        if (active) onPlaybackBlocked(peerId, false);
+      })
+      .catch(() => {
+        if (active) onPlaybackBlocked(peerId, true);
+      });
+
+    return () => {
+      active = false;
+      audioElementsRef.current.delete(peerId);
+      audio.pause();
+      audio.srcObject = null;
+    };
+  }, [audioElementsRef, onPlaybackBlocked, peerId, stream]);
+
+  return <audio ref={audioRef} autoPlay className="hidden" />;
 }
 
 const RTC_CONFIG: RTCConfiguration = {
@@ -51,12 +93,14 @@ export default function CallPanel({
   const [isVideoOff, setIsVideoOff] = useState(false);
   const [callStatus, setCallStatus] = useState<string>('Voice & Cam Ready');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [blockedRemoteAudioPeers, setBlockedRemoteAudioPeers] = useState<Set<string>>(new Set());
 
   // Map of remote peers in the call: peerId => RemotePeer
   const [remotePeers, setRemotePeers] = useState<Map<string, RemotePeer>>(new Map());
 
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const remoteAudioElementsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   const iceServersRef = useRef<RTCIceServer[]>(RTC_CONFIG.iceServers || []);
   const turnAvailableRef = useRef(false);
   const callJoinedRef = useRef(false);
@@ -64,6 +108,33 @@ export default function CallPanel({
   const peerConnections = useRef<Map<string, RTCPeerConnection>>(new Map());
   // Store ICE candidates queued before remote description
   const iceCandidatesQueue = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+
+  const handleRemoteAudioPlayback = useCallback((peerId: string, blocked: boolean) => {
+    setBlockedRemoteAudioPeers((prev) => {
+      if (prev.has(peerId) === blocked) return prev;
+      const next = new Set(prev);
+      if (blocked) {
+        next.add(peerId);
+      } else {
+        next.delete(peerId);
+      }
+      return next;
+    });
+  }, []);
+
+  const enableRemoteAudio = useCallback(async () => {
+    const blockedPeers = new Set<string>();
+    await Promise.all(
+      Array.from(remoteAudioElementsRef.current.entries()).map(async ([peerId, audio]) => {
+        try {
+          await audio.play();
+        } catch {
+          blockedPeers.add(peerId);
+        }
+      })
+    );
+    setBlockedRemoteAudioPeers(blockedPeers);
+  }, []);
 
   // Clean up call
   const endCall = useCallback(() => {
@@ -76,12 +147,18 @@ export default function CallPanel({
     peerConnections.current.clear();
     iceCandidatesQueue.current.clear();
     iceServersRef.current = RTC_CONFIG.iceServers || [];
+    remoteAudioElementsRef.current.forEach((audio) => {
+      audio.pause();
+      audio.srcObject = null;
+    });
+    remoteAudioElementsRef.current.clear();
 
     if (localVideoRef.current) {
       localVideoRef.current.srcObject = null;
     }
 
     setRemotePeers(new Map());
+    setBlockedRemoteAudioPeers(new Set());
     setInCall(false);
     setIsAudioMuted(false);
     setIsVideoOff(false);
@@ -92,6 +169,15 @@ export default function CallPanel({
     }
     callJoinedRef.current = false;
   }, [socket, roomId]);
+
+  useEffect(() => {
+    const video = localVideoRef.current;
+    if (!video || !localStreamRef.current) return;
+    video.srcObject = localStreamRef.current;
+    void video.play().catch((err) => {
+      console.error('Unable to play the local camera preview:', err);
+    });
+  }, [inCall, isVideoOff]);
 
   // Create an RTCPeerConnection for a specific remote peer
   const getOrCreatePeerConnection = useCallback(
@@ -434,10 +520,16 @@ export default function CallPanel({
     return () => {
       localStreamRef.current?.getTracks().forEach((track) => track.stop());
       peerConnections.current.forEach((pc) => pc.close());
+      remoteAudioElementsRef.current.forEach((audio) => {
+        audio.pause();
+        audio.srcObject = null;
+      });
+      remoteAudioElementsRef.current.clear();
     };
   }, []);
 
   const remotePeerList = Array.from(remotePeers.values());
+  const videoTileCount = remotePeerList.length + (inCall ? 1 : 0);
 
   return (
     <div className="w-full cinema-card rounded-2xl p-4 border border-slate-800 flex flex-col gap-3">
@@ -474,9 +566,23 @@ export default function CallPanel({
         </div>
       )}
 
+      {blockedRemoteAudioPeers.size > 0 && (
+        <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs text-amber-200 flex items-center justify-between gap-3">
+          <span>Your browser blocked incoming call audio.</span>
+          <button
+            type="button"
+            onClick={enableRemoteAudio}
+            className="shrink-0 rounded-lg bg-amber-500/20 px-2.5 py-1.5 font-semibold hover:bg-amber-500/30 flex items-center gap-1.5"
+          >
+            <Volume2 className="w-3.5 h-3.5" />
+            Enable audio
+          </button>
+        </div>
+      )}
+
       {/* Video Screens Grid */}
       <div className="relative w-full min-h-[180px] rounded-xl overflow-hidden bg-slate-950 border border-slate-800 p-2">
-        {remotePeerList.length === 0 ? (
+        {remotePeerList.length === 0 && !inCall ? (
           <div className="h-full min-h-[170px] flex flex-col items-center justify-center text-center p-4 space-y-2">
             <div className="w-12 h-12 rounded-full bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-400">
               <Users className="w-6 h-6" />
@@ -495,13 +601,37 @@ export default function CallPanel({
         ) : (
           <div
             className={`grid gap-2 w-full h-full ${
-              remotePeerList.length === 1
+              videoTileCount === 1
                 ? 'grid-cols-1'
-                : remotePeerList.length === 2
+                : videoTileCount === 2
                 ? 'grid-cols-2'
                 : 'grid-cols-2 sm:grid-cols-3'
             }`}
           >
+            {inCall && (
+              <div className="relative aspect-video rounded-lg overflow-hidden bg-slate-900 border border-indigo-500/40 flex items-center justify-center">
+                {isVideoOff ? (
+                  <div className="flex flex-col items-center justify-center text-center space-y-1">
+                    <div className="w-10 h-10 rounded-full bg-slate-800 flex items-center justify-center text-slate-400">
+                      <User className="w-5 h-5" />
+                    </div>
+                    <span className="text-[10px] text-slate-400">Camera Off</span>
+                  </div>
+                ) : (
+                  <video
+                    ref={localVideoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className="w-full h-full object-cover mirror-video"
+                  />
+                )}
+                <div className="absolute bottom-1.5 left-1.5 right-1.5 flex items-center justify-between text-[10px] px-1.5 py-0.5 rounded bg-black/70 text-slate-200">
+                  <span className="font-medium">You</span>
+                  {isAudioMuted && <MicOff className="w-3 h-3 text-rose-400 shrink-0" />}
+                </div>
+              </div>
+            )}
             {remotePeerList.map((peer) => (
               <div
                 key={peer.peerId}
@@ -511,6 +641,7 @@ export default function CallPanel({
                   <video
                     autoPlay
                     playsInline
+                    muted
                     ref={(el) => {
                       if (el && peer.stream) el.srcObject = peer.stream;
                     }}
@@ -532,29 +663,16 @@ export default function CallPanel({
                   <span className="truncate max-w-[100px] font-medium">{peer.peerName}</span>
                   {peer.isAudioMuted && <MicOff className="w-3 h-3 text-rose-400 shrink-0" />}
                 </div>
+                {peer.stream && peer.stream.getAudioTracks().length > 0 && (
+                  <RemoteAudioPlayer
+                    peerId={peer.peerId}
+                    stream={peer.stream}
+                    audioElementsRef={remoteAudioElementsRef}
+                    onPlaybackBlocked={handleRemoteAudioPlayback}
+                  />
+                )}
               </div>
             ))}
-          </div>
-        )}
-
-        {/* Local Self-View PIP */}
-        {inCall && (
-          <div className="absolute bottom-2 right-2 w-24 sm:w-28 aspect-video rounded-lg overflow-hidden border border-slate-700 bg-slate-900 shadow-xl z-20 group">
-            <video
-              ref={localVideoRef}
-              autoPlay
-              playsInline
-              muted
-              className={`w-full h-full object-cover mirror-video ${isVideoOff ? 'hidden' : 'block'}`}
-            />
-            {isVideoOff && (
-              <div className="w-full h-full flex items-center justify-center bg-slate-900 text-slate-500 text-[10px]">
-                Camera Off
-              </div>
-            )}
-            <div className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-black/70 text-[9px] text-slate-300">
-              You {isAudioMuted && '• Muted'}
-            </div>
           </div>
         )}
       </div>

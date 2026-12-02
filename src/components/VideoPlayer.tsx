@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useRef, useEffect, useState } from 'react';
+import React, { useRef, useEffect, useState, useCallback } from 'react';
 import dynamic from 'next/dynamic';
 import { Socket } from 'socket.io-client';
 import {
@@ -20,6 +20,15 @@ import { VideoState } from '@/types';
 import { detectVideoPlatform } from '@/lib/sampleVideos';
 
 const ReactPlayer = dynamic(() => import('react-player'), { ssr: false });
+
+const getSynchronizedTime = (
+  currentTime: number,
+  isPlaying: boolean,
+  timestamp?: number
+) => {
+  if (!isPlaying || typeof timestamp !== 'number') return currentTime;
+  return currentTime + Math.max(0, Date.now() - timestamp) / 1000;
+};
 
 interface VideoPlayerProps {
   socket: Socket | null;
@@ -58,6 +67,26 @@ export default function VideoPlayer({
   // Guard flag to prevent echo loops when remote actions arrive
   const isRemoteActionRef = useRef<boolean>(false);
   const lastEmittedTimeRef = useRef<number>(0);
+  const pendingSeekRef = useRef<number | null>(null);
+  const manualSyncPendingRef = useRef(false);
+
+  const applyPlaybackTime = useCallback((time: number) => {
+    pendingSeekRef.current = time;
+    const player = playerRef.current;
+    if (player && player.readyState > 0) {
+      player.currentTime = time;
+      pendingSeekRef.current = null;
+    }
+  }, []);
+
+  const applyPendingSeek = useCallback(() => {
+    const pendingTime = pendingSeekRef.current;
+    const player = playerRef.current;
+    if (pendingTime !== null && player && player.readyState > 0) {
+      player.currentTime = pendingTime;
+      pendingSeekRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     setHasMounted(true);
@@ -68,9 +97,22 @@ export default function VideoPlayer({
       url: initialVideoState.url,
       title: initialVideoState.title,
     });
-    setCurrentTime(initialVideoState.currentTime || 0);
+    const synchronizedTime = getSynchronizedTime(
+      initialVideoState.currentTime || 0,
+      Boolean(initialVideoState.isPlaying),
+      initialVideoState.timestamp
+    );
+    setCurrentTime(synchronizedTime);
     setIsPlaying(Boolean(initialVideoState.isPlaying));
-  }, [initialVideoState.url, initialVideoState.title]);
+    applyPlaybackTime(synchronizedTime);
+  }, [
+    applyPlaybackTime,
+    initialVideoState.currentTime,
+    initialVideoState.isPlaying,
+    initialVideoState.timestamp,
+    initialVideoState.title,
+    initialVideoState.url,
+  ]);
 
   const formatTime = (seconds: number) => {
     if (isNaN(seconds) || seconds < 0) return '00:00';
@@ -88,16 +130,23 @@ export default function VideoPlayer({
     if (!socket) return;
 
     // Remote Play
-    const handleRemotePlay = ({ currentTime: remoteTime, senderName }: { currentTime: number; senderName?: string }) => {
+    const handleRemotePlay = ({
+      currentTime: remoteTime,
+      timestamp,
+      senderName,
+    }: {
+      currentTime: number;
+      timestamp?: number;
+      senderName?: string;
+    }) => {
       isRemoteActionRef.current = true;
       setSyncStatus(`${senderName || 'A friend'} pressed Play`);
 
-      if (playerRef.current) {
-        const cur = playerRef.current.currentTime || 0;
-        if (Math.abs(cur - remoteTime) > 0.8) {
-          playerRef.current.currentTime = remoteTime;
-        }
+      const synchronizedTime = getSynchronizedTime(remoteTime, true, timestamp);
+      if (Math.abs((playerRef.current?.currentTime || 0) - synchronizedTime) > 0.8) {
+        applyPlaybackTime(synchronizedTime);
       }
+      setCurrentTime(synchronizedTime);
 
       setIsPlaying(true);
       setTimeout(() => {
@@ -106,16 +155,20 @@ export default function VideoPlayer({
     };
 
     // Remote Pause
-    const handleRemotePause = ({ currentTime: remoteTime, senderName }: { currentTime: number; senderName?: string }) => {
+    const handleRemotePause = ({
+      currentTime: remoteTime,
+      senderName,
+    }: {
+      currentTime: number;
+      senderName?: string;
+    }) => {
       isRemoteActionRef.current = true;
       setSyncStatus(`${senderName || 'A friend'} pressed Pause`);
 
-      if (playerRef.current) {
-        const cur = playerRef.current.currentTime || 0;
-        if (Math.abs(cur - remoteTime) > 0.8) {
-          playerRef.current.currentTime = remoteTime;
-        }
+      if (Math.abs((playerRef.current?.currentTime || 0) - remoteTime) > 0.8) {
+        applyPlaybackTime(remoteTime);
       }
+      setCurrentTime(remoteTime);
 
       setIsPlaying(false);
       setTimeout(() => {
@@ -124,14 +177,23 @@ export default function VideoPlayer({
     };
 
     // Remote Seek
-    const handleRemoteSeek = ({ currentTime: remoteTime, senderName }: { currentTime: number; senderName?: string }) => {
+    const handleRemoteSeek = ({
+      currentTime: remoteTime,
+      isPlaying: remoteIsPlaying,
+      timestamp,
+      senderName,
+    }: {
+      currentTime: number;
+      isPlaying?: boolean;
+      timestamp?: number;
+      senderName?: string;
+    }) => {
       isRemoteActionRef.current = true;
       setSyncStatus(`${senderName || 'A friend'} jumped to ${formatTime(remoteTime)}`);
 
-      if (playerRef.current) {
-        playerRef.current.currentTime = remoteTime;
-      }
-      setCurrentTime(remoteTime);
+      const synchronizedTime = getSynchronizedTime(remoteTime, remoteIsPlaying === true, timestamp);
+      applyPlaybackTime(synchronizedTime);
+      setCurrentTime(synchronizedTime);
 
       setTimeout(() => {
         isRemoteActionRef.current = false;
@@ -143,6 +205,8 @@ export default function VideoPlayer({
       isRemoteActionRef.current = true;
       setVideoError(null);
       setCurrentVideo(video);
+      applyPlaybackTime(0);
+      setCurrentTime(0);
       setIsPlaying(false);
       setSyncStatus(`${senderName || 'Someone'} loaded "${video.title}"`);
 
@@ -151,24 +215,6 @@ export default function VideoPlayer({
       }, 500);
     };
 
-    // Peer requests current state (e.g. new joiner)
-    const handlePeerSyncRequest = () => {
-      if (!playerRef.current) return;
-      const cur = playerRef.current.currentTime || 0;
-
-      socket.emit('sync-response', {
-        roomId,
-        videoState: {
-          url: currentVideo.url,
-          title: currentVideo.title,
-          currentTime: cur,
-          isPlaying,
-          timestamp: Date.now(),
-        },
-      });
-    };
-
-    // Peer replies with sync state
     const handlePeerSyncResponse = ({ videoState }: { videoState: VideoState }) => {
       if (!videoState) return;
 
@@ -177,24 +223,31 @@ export default function VideoPlayer({
         setCurrentVideo({ url: videoState.url, title: videoState.title });
       }
 
-      if (playerRef.current && typeof videoState.currentTime === 'number') {
-        playerRef.current.currentTime = videoState.currentTime;
-        setCurrentTime(videoState.currentTime);
+      if (typeof videoState.currentTime === 'number') {
+        const synchronizedTime = getSynchronizedTime(
+          videoState.currentTime,
+          videoState.isPlaying,
+          videoState.timestamp
+        );
+        if (Math.abs((playerRef.current?.currentTime || 0) - synchronizedTime) > 1) {
+          applyPlaybackTime(synchronizedTime);
+        }
+        setCurrentTime(synchronizedTime);
       }
 
       setIsPlaying(videoState.isPlaying);
-      setSyncStatus('In sync with party');
+      if (manualSyncPendingRef.current) {
+        manualSyncPendingRef.current = false;
+        setSyncStatus('In sync with party');
+      }
 
-      setTimeout(() => {
-        isRemoteActionRef.current = false;
-      }, 500);
+      setTimeout(() => { isRemoteActionRef.current = false; }, 500);
     };
 
     socket.on('peer-video-play', handleRemotePlay);
     socket.on('peer-video-pause', handleRemotePause);
     socket.on('peer-video-seek', handleRemoteSeek);
     socket.on('peer-video-change', handleRemoteVideoChange);
-    socket.on('peer-sync-request', handlePeerSyncRequest);
     socket.on('peer-sync-response', handlePeerSyncResponse);
 
     return () => {
@@ -202,10 +255,27 @@ export default function VideoPlayer({
       socket.off('peer-video-pause', handleRemotePause);
       socket.off('peer-video-seek', handleRemoteSeek);
       socket.off('peer-video-change', handleRemoteVideoChange);
-      socket.off('peer-sync-request', handlePeerSyncRequest);
       socket.off('peer-sync-response', handlePeerSyncResponse);
     };
-  }, [socket, roomId, currentVideo, isPlaying]);
+  }, [socket, roomId, currentVideo, applyPlaybackTime]);
+
+  useEffect(() => {
+    if (!socket) return;
+    const requestSync = () => socket.emit('sync-request', { roomId });
+    socket.on('connect', requestSync);
+    if (socket.connected) requestSync();
+    return () => {
+      socket.off('connect', requestSync);
+    };
+  }, [socket, roomId]);
+
+  useEffect(() => {
+    if (!socket || !isPlaying) return;
+    const intervalId = window.setInterval(() => {
+      socket.emit('sync-request', { roomId });
+    }, 5000);
+    return () => window.clearInterval(intervalId);
+  }, [socket, roomId, isPlaying]);
 
   // Local Player Events
   const handlePlayerPlay = () => {
@@ -229,6 +299,10 @@ export default function VideoPlayer({
   };
 
   const handlePlayerTimeUpdate = (event: React.SyntheticEvent<HTMLVideoElement>) => {
+    if (pendingSeekRef.current !== null && event.currentTarget.readyState > 0) {
+      event.currentTarget.currentTime = pendingSeekRef.current;
+      pendingSeekRef.current = null;
+    }
     if (!isSeeking) {
       setCurrentTime(event.currentTarget.currentTime);
     }
@@ -297,6 +371,7 @@ export default function VideoPlayer({
 
   const requestResync = () => {
     if (!socket) return;
+    manualSyncPendingRef.current = true;
     setSyncStatus('Syncing with party...');
     socket.emit('sync-request', { roomId });
   };
@@ -384,6 +459,8 @@ export default function VideoPlayer({
               onPause={handlePlayerPause}
               onTimeUpdate={handlePlayerTimeUpdate}
               onDurationChange={handlePlayerDuration}
+              onLoadedMetadata={applyPendingSeek}
+              onCanPlay={applyPendingSeek}
               onError={handlePlayerError}
               config={{
                 youtube: {

@@ -109,7 +109,39 @@ async function runTests() {
     'Charlie played YouTube stream at 45.0s, synced across Alice, Bob, and David'
   );
 
-  // Test 7: Synced Seek across all viewers
+  await sleep(50);
+  const receivePlayingSync = new Promise((resolve) => client4.once('peer-sync-response', resolve));
+  client4.emit('sync-request', { roomId: ROOM_ID });
+  const playingSync = await receivePlayingSync;
+  assert(
+    playingSync.videoState.isPlaying === true &&
+      playingSync.videoState.currentTime > 45 &&
+      typeof playingSync.videoState.timestamp === 'number',
+    'Resync returns the authoritative playing position advanced from server time'
+  );
+
+  // Test 8: Pausing on any device pauses every other room member
+  const receivePause = Promise.all([
+    new Promise((resolve) => client1.once('peer-video-pause', resolve)),
+    new Promise((resolve) => client3.once('peer-video-pause', resolve)),
+    new Promise((resolve) => client4.once('peer-video-pause', resolve))
+  ]);
+  client2.emit('video-pause', { roomId: ROOM_ID, currentTime: 51.25 });
+  const pauseResults = await receivePause;
+  assert(
+    pauseResults.every((r) => r.currentTime === 51.25 && r.senderName === 'Bob'),
+    'Bob paused playback at 51.25s and all other members received the pause'
+  );
+
+  const receiveSyncState = new Promise((resolve) => client4.once('peer-sync-response', resolve));
+  client4.emit('sync-request', { roomId: ROOM_ID });
+  const syncState = await receiveSyncState;
+  assert(
+    syncState.videoState.isPlaying === false && syncState.videoState.currentTime === 51.25,
+    'Resync returns the authoritative paused room position'
+  );
+
+  // Test 9: Synced Seek across all viewers
   const receiveSeek = Promise.all([
     new Promise((resolve) => client1.once('peer-video-seek', resolve)),
     new Promise((resolve) => client2.once('peer-video-seek', resolve)),
@@ -123,7 +155,7 @@ async function runTests() {
     'David seeked YouTube stream to 130.5s, all 3 peers synchronized'
   );
 
-  // Test 8: Call credentials are issued only to room members
+  // Test 10: Call credentials are issued only to room members
   const aliceIceConfig = new Promise((resolve) => client1.once('call-ice-servers', resolve));
   client1.emit('call-join', { roomId: ROOM_ID });
   const iceConfig = await aliceIceConfig;
@@ -149,7 +181,7 @@ async function runTests() {
     assert(iceConfig.turnAvailable === false, 'TURN is reported unavailable when not configured');
   }
 
-  // Test 9: Only existing call participants receive a new caller
+  // Test 11: Only existing call participants receive a new caller
   const bobIceConfig = new Promise((resolve) => client2.once('call-ice-servers', resolve));
   const bobJoinedCall = new Promise((resolve) => client1.once('peer-call-joined', resolve));
   let roomOnlyPeerReceivedCall = false;
@@ -163,7 +195,7 @@ async function runTests() {
   await sleep(100);
   assert(!roomOnlyPeerReceivedCall, 'Room members outside the call receive no call signaling');
 
-  // Test 10: Signaling is routed only between active callers
+  // Test 12: Signaling is routed only between active callers
   const receiveOffer = new Promise((resolve) => client1.once('webrtc-offer', resolve));
   client2.emit('webrtc-offer', {
     roomId: ROOM_ID,
@@ -191,7 +223,7 @@ async function runTests() {
   await sleep(100);
   assert(client3.connected && !unauthorizedOfferReceived, 'Invalid or unauthorized call signaling is ignored');
 
-  // Test 11: Member leaves room, count updates for remaining 3 members
+  // Test 13: Member leaves room, count updates for remaining 3 members
   const receiveLeave = new Promise((resolve) => client1.once('peer-left', resolve));
   client4.disconnect();
   const leaveResult = await receiveLeave;

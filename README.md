@@ -26,7 +26,7 @@
   - WebRTC's DTLS-SRTP encrypts media in transit; Socket.IO carries call setup/signaling only.
   - Grid of video tiles showing each friend with name tag and mic mute indicator.
   - Individual Microphone mute/unmute and Camera on/off toggles.
-  - Local Picture-in-Picture (PIP) preview.
+  - Side-by-side local and remote video tiles, with a fallback prompt if the browser blocks incoming call audio.
 - **🌙 Dark Movie-Night Theme**: Deep charcoal/slate styling, custom cinema scrollbars, and glowing neon accents.
 - **📱 Fully Responsive**: Optimized for desktop monitors, laptops, tablets, and mobile devices (with mobile tab switcher).
 
@@ -95,7 +95,7 @@ Open your browser and navigate to:
 4. **Test Group Voice & Video**:
    - Click **"Join Group Voice & Cam"** in the call panel.
    - Allow microphone and camera access.
-   - Watch the video grid arrange tiles for all active callers with local PIP and mute toggles.
+   - Watch the video grid show your own camera alongside other callers, with microphone and camera controls.
 
 5. **Test Group Chat**:
    - Send chat messages and popcorn reactions 🍿 to test real-time group conversations.
